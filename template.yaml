@@ -1,0 +1,112 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: Serverless Python demo – API -> Lambda -> DynamoDB, Stream -> Lambda -> SNS
+
+Globals:
+  Function:
+    Runtime: python3.10
+    Timeout: 10
+    MemorySize: 256
+    Tracing: Active
+    Environment:
+      Variables:
+        TABLE_NAME: !Ref LoanEventsTable
+        METRICS_TABLE_NAME: !Ref DailyMetricsTable
+        ALERT_TOPIC_ARN: !Ref AlertTopic
+
+Resources:
+
+  ApiGateway:
+    Type: AWS::Serverless::Api
+    Properties:
+      StageName: prod
+
+  IngestFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/ingest/
+      Handler: app.handler
+      Events:
+        PostEvent:
+          Type: Api
+          Properties:
+            RestApiId: !Ref ApiGateway
+            Path: /events
+            Method: post
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref LoanEventsTable
+      Environment:
+        Variables:
+          LOG_LEVEL: INFO
+
+  AggregateFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/aggregate/
+      Handler: app.handler
+      Events:
+        Stream:
+          Type: DynamoDB
+          Properties:
+            Stream: !GetAtt LoanEventsTable.StreamArn
+            StartingPosition: LATEST
+            BatchSize: 25
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref DailyMetricsTable
+        - SNSPublishMessagePolicy:
+            TopicName: !GetAtt AlertTopic.TopicName
+      Environment:
+        Variables:
+          LOG_LEVEL: INFO
+
+  LoanEventsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: loan_id
+          AttributeType: S
+        - AttributeName: ts
+          AttributeType: S
+      KeySchema:
+        - AttributeName: loan_id
+          KeyType: HASH
+        - AttributeName: ts
+          KeyType: RANGE
+      StreamSpecification:
+        StreamViewType: NEW_IMAGE
+      TableName: !Sub '${AWS::StackName}-loan-events'
+
+  DailyMetricsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: date
+          AttributeType: S
+        - AttributeName: state_event
+          AttributeType: S
+      KeySchema:
+        - AttributeName: date
+          KeyType: HASH
+        - AttributeName: state_event
+          KeyType: RANGE
+      TableName: !Sub '${AWS::StackName}-daily-metrics'
+
+  AlertTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub '${AWS::StackName}-alerts'
+
+Outputs:
+  ApiUrl:
+    Value: !Sub 'https://${ApiGateway}.execute-api.${AWS::Region}.amazonaws.com/prod'
+    Description: Invoke URL for the API
+  LoanEventsTableName:
+    Value: !Ref LoanEventsTable
+  DailyMetricsTableName:
+    Value: !Ref DailyMetricsTable
+  AlertTopicArn:
+    Value: !Ref AlertTopic
